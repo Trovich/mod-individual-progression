@@ -17,6 +17,12 @@ private:
 public:
     IndividualPlayerProgression() : PlayerScript("IndividualProgression") { }
 
+    // login and every change of map: the era must be there before the first objects are sent, or the floor of Acherus comes late
+    void OnPlayerSendInitialPacketsBeforeAddToMap(Player* player, WorldPacket& /*data*/) override
+    {
+        sIndividualProgression->UpdateEraPhases(player);
+    }
+
     void OnPlayerLogin(Player* player) override
     {
         if (!sIndividualProgression->enabled)
@@ -28,9 +34,13 @@ public:
         if (!sIndividualProgression->isNormalAccount(player)) // bot or exluded account
         {
             if (sIndividualProgression->isBotAccount(player))
+            {
                 sIndividualProgression->UpdateRNDbotSpells(player); // give class spells to RNDbots that have been removed from trainers by IP.
-            
-            if (player->GetLevel() <= 60)
+                sIndividualProgression->ResetBotProgression(player);
+                if (Group* group = player->GetGroup())
+                    sIndividualProgression->SyncBotsProgressionToLeader(group);
+            }
+            else if (player->GetLevel() <= 60)
                 sIndividualProgression->ForceUpdateProgressionState(player, static_cast<ProgressionState>(0));
             else if ((player->GetLevel() > 60) && (player->GetLevel() <= 70))
                 sIndividualProgression->ForceUpdateProgressionState(player, static_cast<ProgressionState>(8));
@@ -646,8 +656,13 @@ public:
                     return IsTBCRaceStartingZone(mapid, x, y, z);
             }
 
+        }
+        // Quel'Thalas lives on map 0 since the Quel'Thalas move (2026-12-15, docs/quelthalas-move.md decision V6): the
+        // Isle of Quel'Danas gate goes by zone on either map
+        if (mapid == MAP_OUTLAND || mapid == MAP_EASTERN_KINGDOMS)
+        {
             Map const *map = sMapMgr->FindMap(mapid, 0);
-            uint32 zoneId = map->GetZoneId(0, x, y, z);
+            uint32 zoneId = map ? map->GetZoneId(0, x, y, z) : 0;
 
             if (!sIndividualProgression->hasPassedProgression(player, PROGRESSION_TBC_TIER_4) && zoneId == AREA_ISLE_OF_QUEL_DANAS)
             {
@@ -802,6 +817,11 @@ public:
         if (instanceTemplate)
         {
             if (instanceTemplate->Parent == MAP_OUTLAND && !sIndividualProgression->hasPassedProgression(player, PROGRESSION_PRE_TBC))
+                return false;
+
+            // Zul'Aman, Magisters' Terrace, Sunwell Plateau: parent map 0 since the Quel'Thalas move, still TBC content
+            if ((mapid == MAP_ZUL_AMAN || mapid == MAP_MAGISTERS_TERRACE || mapid == MAP_THE_SUNWELL) &&
+                !sIndividualProgression->hasPassedProgression(player, PROGRESSION_PRE_TBC))
                 return false;
 
             if (instanceTemplate->Parent == MAP_NORTHREND && mapid != MAP_NAXXRAMAS && !sIndividualProgression->hasPassedProgression(player, PROGRESSION_TBC_TIER_5))
@@ -1275,7 +1295,7 @@ public:
 
         uint32 mapid = player->GetMap()->GetId();
 
-        if (mapid && mapid == MAP_OUTLAND) // prevent entering Sun's Reach Harbor in Quel'Danas without proper progression
+        if (mapid == MAP_OUTLAND || mapid == MAP_EASTERN_KINGDOMS) // prevent entering Sun's Reach Harbor in Quel'Danas without proper progression (map 0 since the Quel'Thalas move)
         {
             if (sIndividualProgression->isNormalAccount(player))
             {
@@ -1287,7 +1307,7 @@ public:
                     if (teamId == TEAM_ALLIANCE)
                         player->TeleportTo(0, 2270.32f, -5341.56f, 87, 1.34946f); // Light's Hope Chapel
                     else // Horde
-                        player->TeleportTo(530, 9373.69f, -7168.46f, 9.17572f, 1.04876f); // Eversong Woods
+                        player->TeleportTo(MAP_EASTERN_KINGDOMS, 6740.36f, -4668.46f, 9.17572f, 1.04876f); // Eversong Woods (530 9373.69 -7168.46 before the Quel'Thalas move)
                 }
             }
         }
@@ -1415,6 +1435,45 @@ public:
             return;
 
         sIndividualProgression->SyncBotsProgressionToLeader(group);
+    }
+
+    // A bot that is no longer led by a real player gets everything open again
+    void OnRemoveMember(Group* /*group*/, ObjectGuid guid, RemoveMethod /*method*/, ObjectGuid /*kicker*/, char const* /*reason*/) override
+    {
+        Player* removed = ObjectAccessor::FindPlayer(guid);
+        if (!removed)
+            return;
+
+        sIndividualProgression->ResetBotProgression(removed);
+
+        // back in its own group after a battleground
+        if (Group* group = removed->GetGroup())
+            sIndividualProgression->SyncBotsProgressionToLeader(group);
+    }
+
+    void OnChangeLeader(Group* group, ObjectGuid newLeaderGuid, ObjectGuid /*oldLeaderGuid*/) override
+    {
+        Player* leader = ObjectAccessor::FindPlayer(newLeaderGuid);
+        if (!group || !leader)
+            return;
+
+        if (sIndividualProgression->isBotAccount(leader))
+            ResetBots(group);
+        else
+            sIndividualProgression->SyncBotsProgressionToLeader(group);
+    }
+
+    void OnDisband(Group* group) override
+    {
+        if (group)
+            ResetBots(group);
+    }
+
+private:
+    static void ResetBots(Group* group)
+    {
+        for (GroupReference* itr = group->GetFirstMember(); itr; itr = itr->next())
+            sIndividualProgression->ResetBotProgression(itr->GetSource());
     }
 };
 

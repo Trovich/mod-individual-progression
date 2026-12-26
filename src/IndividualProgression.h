@@ -397,6 +397,20 @@ PvPTitleData const AchievementData[14] =
     { ACHIEVEMENT_GRAND_MARSHAL,        ACHIEVEMENT_HIGH_WARLORD       }
 };
 
+// World eras (docs/world-phasing.md): phase bits that follow the progression state everywhere, unlike the IPP_PHASE auras
+// that only work in the listed areas. A building bit is there in every phase (Acherus also stands in quest phases), a
+// "normal" bit only together with phase 1: creatures and objects of the usual world must not show up in quest phases.
+// Exactly one era is on at a time; what lives in two of them gets both bits. All must stay inside PHASEMASK_ERAS.
+enum WorldEraPhases : uint32
+{
+    ERA_PHASE_BEFORE_NAXX40         = 1 << 22,  // states 0-5
+    ERA_PHASE_NAXX40                = 1 << 23,  // states 6-12, Naxxramas over Plaguewood
+    ERA_PHASE_WRATH                 = 1 << 24,  // states 13+, Acherus over the Plaguelands
+    ERA_PHASE_BEFORE_NAXX40_NORMAL  = ERA_PHASE_BEFORE_NAXX40 << 3,
+    ERA_PHASE_NAXX40_NORMAL         = ERA_PHASE_NAXX40 << 3,
+    ERA_PHASE_WRATH_NORMAL          = ERA_PHASE_WRATH << 3
+};
+
 class IndividualProgression
 {
 public:
@@ -426,9 +440,12 @@ public:
     bool isBotAccount(Player* player);
     bool isNormalAccount(Player* player);
     void SyncBotsProgressionToLeader(Group* group);
+    void ResetBotProgression(Player* player);
     bool isAttuned(Player* player);
     bool isPlayerInDungeonOrRaid(Player* player);
     void checkIPPhasing(Player* player, uint32 newArea);
+    uint32 AddEraPhases(Player const* player, uint32 phaseMask) const;
+    void UpdateEraPhases(Player* player) const;
     void checkIPProgression(Player* player);
     void UpdateProgressionAchievements(Player* player, uint16 achievementID);
     void UpdateGroupAttunement(Player* player, std::string location);

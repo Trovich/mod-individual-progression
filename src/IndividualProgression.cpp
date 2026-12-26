@@ -5,6 +5,8 @@
 #include "IndividualProgression.h"
 #include "naxxramas_40.h"
 #include "ReputationMgr.h"
+#include "Transport.h"
+#include "UpdateData.h"
 
 IndividualProgression* IndividualProgression::instance()
 {
@@ -69,6 +71,8 @@ void IndividualProgression::UpdateProgressionState(Player* player, ProgressionSt
             player->CompleteQuest(PROGRESSION_QUEST);
             player->RewardQuest(quest, 0, player, false, false);
         }
+
+        UpdateEraPhases(player);
     }
 }
 
@@ -100,6 +104,60 @@ void IndividualProgression::ForceUpdateProgressionState(Player* player, Progress
         player->CompleteQuest(PROGRESSION_QUEST);
         player->RewardQuest(quest, 0, player, false, false);
     }
+
+    sIndividualProgression->UpdateEraPhases(player);
+}
+
+// Replaces the era bits of a phase mask by those of the player's progression state.
+// Also runs while the player is being loaded, so no IsInWorld check here (GetPlayerProgressionFromQuests has one).
+uint32 IndividualProgression::AddEraPhases(Player const* player, uint32 phaseMask) const
+{
+    if (phaseMask == PHASEMASK_ANYWHERE) // game master
+        return phaseMask;
+
+    uint8 state = enabled ? 0 : PROGRESSION_WOTLK_TIER_5; // without the module the world is the WotLK one
+    if (enabled)
+    {
+        for (uint8 i = PROGRESSION_WOTLK_TIER_5; i >= PROGRESSION_MOLTEN_CORE; --i)
+        {
+            if (player->GetQuestStatus(66000 + i) == QUEST_STATUS_REWARDED)
+            {
+                state = i;
+                break;
+            }
+        }
+
+        if (progressionLimit && state > progressionLimit)
+            state = progressionLimit;
+    }
+
+    uint32 eras = ERA_PHASE_BEFORE_NAXX40;
+    if (state >= PROGRESSION_TBC_TIER_5)
+        eras = ERA_PHASE_WRATH;
+    else if (state >= PROGRESSION_AQ)
+        eras = ERA_PHASE_NAXX40;
+
+    phaseMask &= ~uint32(PHASEMASK_ERAS);
+    if (phaseMask & PHASEMASK_NORMAL)
+        eras |= eras << 3;
+
+    return phaseMask | eras;
+}
+
+void IndividualProgression::UpdateEraPhases(Player* player) const
+{
+    if (!player)
+        return;
+
+    uint32 phaseMask = AddEraPhases(player, player->GetPhaseMask());
+    if (phaseMask == player->GetPhaseMask())
+        return;
+
+    player->SetPhaseMask(phaseMask, true);
+
+    // the player's own view is refreshed only after a move, pretend there was one (as AuraEffect::HandlePhase does)
+    if (player->IsInWorld())
+        player->m_last_notify_position.Relocate(-5000.0f, -5000.0f, -5000.0f);
 }
 
 void IndividualProgression::CheckAdjustments(Player* player) const
@@ -480,11 +538,26 @@ void IndividualProgression::SyncBotsProgressionToLeader(Group* group)
     for (GroupReference* itr = group->GetFirstMember(); itr; itr = itr->next())
     {
         Player* member = itr->GetSource();
-        if (!member || isNormalAccount(member))
+        if (!member || isNormalAccount(member) || GetPlayerProgressionFromQuests(member) == refProgress)
             continue;
 
         ForceUpdateProgressionState(member, static_cast<ProgressionState>(refProgress));
+        checkIPPhasing(member, member->GetAreaId());
     }
+}
+
+// Everything is open to a bot: on its own it has the last WotLK state, whatever its level.
+// Only a group with a real player as the leader changes it (SyncBotsProgressionToLeader), to share the leader's phases.
+void IndividualProgression::ResetBotProgression(Player* player)
+{
+    if (!enabled || !player || !player->IsInWorld() || !isBotAccount(player))
+        return;
+
+    if (GetPlayerProgressionFromQuests(player) == PROGRESSION_WOTLK_TIER_5)
+        return;
+
+    ForceUpdateProgressionState(player, PROGRESSION_WOTLK_TIER_5);
+    checkIPPhasing(player, player->GetAreaId());
 }
 
 void IndividualProgression::checkIPPhasing(Player* player, uint32 newArea)
@@ -1200,8 +1273,88 @@ public:
     }
 };
 
+constexpr uint32 GO_NAXXRAMAS_PLAGUEWOOD = 181056;
+
+// Transports are sent once, on entering the map, and not by the visibility code. One that belongs to an era (Naxxramas over
+// Plaguewood) has to appear and disappear by hand when the player's phase changes.
+static void UpdateEraTransports(Player* player, uint32 oldPhaseMask, uint32 newPhaseMask)
+{
+    UpdateData data;
+    for (Transport* transport : player->GetMap()->GetAllTransports())
+    {
+        uint32 eras = transport->GetPhaseMask();
+        if (!(eras & PHASEMASK_ERAS) || transport == player->GetTransport())
+            continue;
+
+        bool before = eras & oldPhaseMask;
+        bool after = eras & newPhaseMask;
+        if (before == after)
+            continue;
+
+        if (after)
+            transport->BuildCreateUpdateBlockForPlayer(&data, player);
+        else
+            transport->BuildOutOfRangeUpdateBlock(&data);
+    }
+
+    if (!data.HasData())
+        return;
+
+    WorldPacket packet;
+    data.BuildPacket(packet);
+    player->SendDirectMessage(&packet);
+}
+
+// Keeps the era bits on a player and on what it controls, whoever changes the phase (auras, scripts, .gm off)
+class IndividualProgression_EraPhasesScript : public GlobalScript
+{
+public:
+    IndividualProgression_EraPhasesScript() : GlobalScript("IndividualProgression_EraPhasesScript", { GLOBALHOOK_ON_BEFORE_WORLDOBJECT_SET_PHASEMASK }) { }
+
+    void OnBeforeWorldObjectSetPhaseMask(WorldObject const* worldObject, uint32& oldPhaseMask, uint32& newPhaseMask, bool& /*useCombinedPhases*/, bool& /*update*/) override
+    {
+        if (Player const* player = worldObject->ToPlayer())
+        {
+            newPhaseMask = sIndividualProgression->AddEraPhases(player, newPhaseMask);
+            if (player->IsInWorld())
+                UpdateEraTransports(const_cast<Player*>(player), oldPhaseMask, newPhaseMask);
+        }
+        else if (Creature const* creature = worldObject->ToCreature())
+        {
+            // not in world yet = the fields that hold the owner may not exist
+            if (creature->IsInWorld())
+                if (Player const* owner = creature->GetCharmerOrOwnerPlayerOrPlayerItself())
+                    newPhaseMask = sIndividualProgression->AddEraPhases(owner, newPhaseMask);
+        }
+    }
+};
+
+class IndividualProgression_EraBuildingsScript : public WorldScript
+{
+public:
+    IndividualProgression_EraBuildingsScript() : WorldScript("IndividualProgression_EraBuildingsScript", { WORLDHOOK_ON_STARTUP }) { }
+
+    // a building seen from all over the zone exists only once its grid is loaded
+    void OnStartup() override
+    {
+        Map* map = sMapMgr->CreateBaseMap(MAP_EASTERN_KINGDOMS);
+        if (!map)
+            return;
+
+        map->LoadGrid(2460.41f, -5593.58f); // Acherus
+        map->LoadGrid(3132.75f, -3731.26f); // portal of Naxxramas
+
+        // Naxxramas circles over Plaguewood as a transport, which is shown to the whole map: seen from Ghostlands too
+        for (Transport* transport : map->GetAllTransports())
+            if (transport->GetEntry() == GO_NAXXRAMAS_PLAGUEWOOD)
+                transport->SetPhaseMask(ERA_PHASE_NAXX40, false);
+    }
+};
+
 // Add all scripts in one
 void AddSC_mod_individual_progression()
 {
     new IndividualPlayerProgression_WorldScript();
+    new IndividualProgression_EraPhasesScript();
+    new IndividualProgression_EraBuildingsScript();
 }
